@@ -78,6 +78,12 @@ public enum AppLifecycle {
     }
 
     /// Classify a real AXWindow element as login screen or logged in.
+    ///
+    /// Order matters: cheap structural checks come before recursive AX scans.
+    /// The original implementation called `findFirst(..., identifier: "Logo")`
+    /// with the default maxDepth=10 _before_ checking the chat-list structure,
+    /// which on KakaoTalk Mac 26.3 (with hundreds of chat rows) walked the
+    /// entire AX tree and stalled the CLI for 30+ seconds before timing out.
     private static func classifyWindow(_ window: AXUIElement) -> KakaoAppState {
         let id = AXHelpers.identifier(window)
         if id == "Main Window" {
@@ -85,20 +91,49 @@ public enum AppLifecycle {
             if title.lowercased().contains("log in") || title == "로그인" {
                 return .loginScreen
             }
-            if AXHelpers.findFirst(window, role: "AXImage", identifier: "Logo") != nil {
-                return .loginScreen
-            }
+            // Fast path: chatListTable is a 2-deep iteration over the window's
+            // direct children — present iff we're logged in.
             if AXHelpers.chatListTable(window) != nil {
                 return .loggedIn
             }
+            // Fall back to bounded Logo scan (depth 4 is plenty — Logo lives
+            // high in the login screen's view hierarchy).
+            if AXHelpers.findFirst(window, role: "AXImage", identifier: "Logo", maxDepth: 4) != nil {
+                return .loginScreen
+            }
             return .loggedIn
         }
-        // Check for update dialog
-        if AXHelpers.findFirst(window, role: "AXButton", text: "update") != nil ||
-           AXHelpers.findFirst(window, role: "AXButton", text: "업데이트") != nil {
+        // Check for update dialog (bounded depth — buttons live near the top).
+        if AXHelpers.findFirst(window, role: "AXButton", text: "update", maxDepth: 4) != nil ||
+           AXHelpers.findFirst(window, role: "AXButton", text: "업데이트", maxDepth: 4) != nil {
             return .updateRequired
         }
         return .loginScreen
+    }
+
+    /// Run an osascript with a hard timeout. Returns stdout on success, nil on
+    /// timeout or launch failure. KakaoTalk version mismatches in status bar /
+    /// menu structure used to cause the underlying osascript click to hang
+    /// forever (the original code called `waitUntilExit()` with no timeout) —
+    /// this helper bounds the wait so detection degrades to "unknown" instead
+    /// of locking the entire CLI.
+    private static func runOsaScript(_ script: String, timeout: TimeInterval) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        if process.isRunning {
+            process.terminate()
+            return nil
+        }
+        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
     }
 
     /// Check KakaoTalk's status bar menu to determine login state.
@@ -119,23 +154,9 @@ public enum AppLifecycle {
             end tell
         end tell
         """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            if output.contains("Log out") || output.contains("로그아웃") {
-                return .loggedIn
-            }
-            if output.contains("Log in") || output.contains("로그인") {
-                return .loginScreen
-            }
-        } catch {}
+        guard let output = runOsaScript(script, timeout: 3.0) else { return .unknown }
+        if output.contains("Log out") || output.contains("로그아웃") { return .loggedIn }
+        if output.contains("Log in") || output.contains("로그인") { return .loginScreen }
         return .unknown
     }
 
@@ -281,6 +302,8 @@ public enum AppLifecycle {
     /// Try to show KakaoTalk's main window when running with no visible windows.
     /// Uses AppleScript to click "Open KakaoTalk" in the status bar menu,
     /// which is the only reliable way since the AX hierarchy is non-standard.
+    /// Bounded by `runOsaScript`'s timeout so a KakaoTalk version with a
+    /// changed status bar menu can't hang the CLI indefinitely.
     private static func showMainWindow(_ axApp: AXUIElement) {
         let script = """
         tell application "System Events"
@@ -299,13 +322,7 @@ public enum AppLifecycle {
             end tell
         end tell
         """
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.run()
-        process.waitUntilExit()
+        _ = runOsaScript(script, timeout: 3.0)
     }
 }
 

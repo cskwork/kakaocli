@@ -186,28 +186,50 @@ public enum AXHelpers {
         return nil
     }
 
+    /// Find the first element matching an identifier, regardless of role.
+    /// Useful for tab buttons that have switched role between KakaoTalk versions
+    /// (e.g., the chatrooms tab is `AXButton` in 26.x but was `AXCheckBox` previously).
+    public static func findFirstByIdentifier(_ element: AXUIElement, identifier targetId: String, maxDepth: Int = 10, currentDepth: Int = 0) -> AXUIElement? {
+        guard currentDepth <= maxDepth else { return nil }
+        if identifier(element) == targetId { return element }
+        for child in children(element) {
+            if let found = findFirstByIdentifier(child, identifier: targetId, maxDepth: maxDepth, currentDepth: currentDepth + 1) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// Known chat-name AXStaticText identifiers across KakaoTalk Mac versions.
+    /// Newest first — `_NS:40` is KakaoTalk Mac 26.x; older builds (≤25.x) used `_NS:18`.
+    private static let chatNameIdentifiers: Set<String> = ["_NS:40", "_NS:18"]
+
     /// Find the AXRow in a chat list whose name label matches the given text.
-    /// KakaoTalk chat list: AXTable > AXRow > AXCell > AXStaticText(id="_NS:18")
+    /// KakaoTalk chat list: AXTable > AXRow > AXCell > AXStaticText(id in {_NS:40, _NS:18}).
     public static func findChatRow(_ table: AXUIElement, chatName: String, exact: Bool = false) -> AXUIElement? {
         for row in children(table) {
             guard role(row) == "AXRow" else { continue }
             for cell in children(row) {
                 guard role(cell) == "AXCell" else { continue }
                 for child in children(cell) {
-                    if role(child) == "AXStaticText" && identifier(child) == "_NS:18" {
-                        let name = value(child) ?? ""
-                        let matches = exact ? name == chatName : name.localizedCaseInsensitiveContains(chatName)
-                        if matches {
-                            return row
-                        }
-                    }
+                    guard role(child) == "AXStaticText" else { continue }
+                    guard let id = identifier(child), chatNameIdentifiers.contains(id) else { continue }
+                    let name = value(child) ?? ""
+                    let matches = exact ? name == chatName : name.localizedCaseInsensitiveContains(chatName)
+                    if matches { return row }
                 }
             }
         }
         return nil
     }
 
-    /// Find the self-chat row (identified by "badge me" image in the cell).
+    /// Self-chat names across locales (the fixed system-assigned title for "나와의 채팅").
+    private static let selfChatNames: [String] = ["나와의 채팅", "Self chat", "Notes"]
+
+    /// Find the self-chat row.
+    /// Tries the older `badge me` image marker first, then falls back to the
+    /// fixed display name ("나와의 채팅" / "Self chat" / "Notes") which is more
+    /// resilient to image-resource renames in newer KakaoTalk versions.
     public static func findSelfChatRow(_ table: AXUIElement) -> AXUIElement? {
         for row in children(table) {
             guard role(row) == "AXRow" else { continue }
@@ -216,9 +238,12 @@ public enum AXHelpers {
                 for child in children(cell) {
                     if role(child) == "AXImage" {
                         let desc = description(child) ?? ""
-                        if desc.contains("badge me") {
-                            return row
-                        }
+                        if desc.contains("badge me") { return row }
+                    }
+                    if role(child) == "AXStaticText" {
+                        guard let id = identifier(child), chatNameIdentifiers.contains(id) else { continue }
+                        let name = value(child) ?? ""
+                        if selfChatNames.contains(where: { name.contains($0) }) { return row }
                     }
                 }
             }

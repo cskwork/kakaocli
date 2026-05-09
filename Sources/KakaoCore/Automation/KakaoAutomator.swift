@@ -34,8 +34,10 @@ public final class KakaoAutomator {
             Thread.sleep(forTimeInterval: 0.3)
         }
 
-        // 4. Ensure we're on the Chats tab
-        if let chatroomsTab = AXHelpers.findFirst(mainWindow, role: "AXCheckBox", identifier: "chatrooms") {
+        // 4. Ensure we're on the Chats tab.
+        //    KakaoTalk 26.x exposes the tab as AXButton; older versions used AXCheckBox.
+        //    Use a role-agnostic identifier lookup so future role flips don't break this step.
+        if let chatroomsTab = AXHelpers.findFirstByIdentifier(mainWindow, identifier: "chatrooms") {
             _ = AXHelpers.performAction(chatroomsTab, kAXPressAction as String)
             Thread.sleep(forTimeInterval: 0.3)
         }
